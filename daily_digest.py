@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import email.utils
 import html
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 from zoneinfo import ZoneInfo
@@ -34,7 +36,10 @@ from zoneinfo import ZoneInfo
 from send_digest import DigestError, build_message, normalize_digest, send_message
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-USER_AGENT = "DailyEnglishDigest/1.0 (RSS reader; GitHub Actions)"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 MAX_ARTICLES = 3
 MAX_BODY_CHARS = 50000
 
@@ -285,6 +290,108 @@ def extract_with_lxml(page: str) -> str:
     return ""
 
 
+class ParagraphHTMLParser(HTMLParser):
+    """Small standard-library fallback that collects article-like paragraphs."""
+
+    SKIP_TAGS = {
+        "script",
+        "style",
+        "noscript",
+        "template",
+        "svg",
+        "nav",
+        "header",
+        "footer",
+        "aside",
+        "form",
+    }
+    SCOPE_TAGS = {"article", "main"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.scope_depth = 0
+        self.in_paragraph = False
+        self.buffer: list[str] = []
+        self.scoped_paragraphs: list[str] = []
+        self.all_paragraphs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if tag in self.SCOPE_TAGS:
+            self.scope_depth += 1
+            return
+        if tag == "p" and not self.in_paragraph:
+            self.in_paragraph = True
+            self.buffer = []
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self.skip_depth:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if tag in self.SCOPE_TAGS:
+            if self.scope_depth:
+                self.scope_depth -= 1
+            return
+        if tag == "p":
+            self._flush_paragraph()
+
+    def handle_data(self, data: str) -> None:
+        if self.in_paragraph and not self.skip_depth:
+            self.buffer.append(data)
+
+    def _flush_paragraph(self) -> None:
+        if not self.in_paragraph:
+            return
+        text = re.sub(r"\s+", " ", "".join(self.buffer)).strip()
+        self.in_paragraph = False
+        self.buffer = []
+        if len(text) < 30:
+            return
+        lower = text.lower()
+        if lower.startswith(
+            (
+                "we use cookies",
+                "by continuing to use",
+                "sign up to",
+                "sign up for",
+                "get the latest headlines",
+            )
+        ):
+            return
+        target = self.scoped_paragraphs if self.scope_depth > 0 else self.all_paragraphs
+        if text not in target:
+            target.append(text)
+
+    def result(self) -> str:
+        self._flush_paragraph()
+        paragraphs = (
+            self.scoped_paragraphs
+            if len(self.scoped_paragraphs) >= 2
+            else self.all_paragraphs
+        )
+        return "\n\n".join(paragraphs)
+
+
+def extract_with_html_parser(page: str) -> str:
+    parser = ParagraphHTMLParser()
+    try:
+        parser.feed(page)
+        parser.close()
+    except Exception:
+        return ""
+    return parser.result()
+
+
 def normalize_body(text: str) -> str:
     paragraphs: list[str] = []
     for block in re.split(r"\n+", text or ""):
@@ -313,30 +420,101 @@ def extract_article_body(page: str) -> str:
         body = normalize_body(extract_json_ld_body(page))
     if len(body) < 250:
         body = normalize_body(extract_with_lxml(page))
+    if len(body) < 250:
+        body = normalize_body(extract_with_html_parser(page))
     return body
 
 
-def fetch_full_text(url: str) -> str:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        content_type = (response.headers.get("Content-Type") or "").lower()
-        if "html" not in content_type:
-            return ""
-        payload = response.read(4_500_000)
-        charset = response.headers.get_content_charset() or "utf-8"
-    page = payload.decode(charset, errors="replace")
-    body = extract_article_body(page)
+def page_title(page: str) -> str:
+    match = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    if not match:
+        return ""
+    return re.sub(r"\s+", " ", html.unescape(match.group(1))).strip()[:120]
+
+
+def trim_body(body: str) -> str:
+    body = normalize_body(body)
     if len(body) > MAX_BODY_CHARS:
         cut = body[:MAX_BODY_CHARS].rsplit("\n\n", 1)[0].rstrip()
         body = cut + "\n\n（原文较长，此处已截断。）"
     return body
+
+
+def clean_reader_markdown(text: str) -> str:
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"(?m)^#{1,6}\s*", "", text)
+    text = text.replace("**", "").replace("__", "")
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    return normalize_body(text)
+
+
+def fetch_via_reader(url: str) -> str:
+    request = urllib.request.Request(
+        f"https://r.jina.ai/{url}",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/plain",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        payload = response.read(3_000_000)
+        charset = response.headers.get_content_charset() or "utf-8"
+    text = payload.decode(charset, errors="replace")
+    if "Markdown Content:" in text:
+        text = text.split("Markdown Content:", 1)[1]
+    else:
+        lines = text.splitlines()
+        while lines and re.match(
+            r"^(Title|URL Source|Published Time|Description):", lines[0]
+        ):
+            lines.pop(0)
+        text = "\n".join(lines)
+    return clean_reader_markdown(text)
+
+
+def fetch_full_text(url: str) -> str:
+    direct_error = ""
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            payload = response.read(4_500_000)
+            charset = response.headers.get_content_charset() or "utf-8"
+        page = payload.decode(charset, errors="replace")
+        if "html" in content_type:
+            body = extract_article_body(page)
+            if body:
+                return trim_body(body)
+            direct_error = (
+                f"直接解析未得到正文（HTML {len(page)} 字符，"
+                f"title={page_title(page) or '无'}）"
+            )
+        else:
+            direct_error = f"直接抓取返回非 HTML（Content-Type={content_type or '未知'}）"
+    except Exception as exc:
+        direct_error = f"直接抓取失败（{type(exc).__name__}: {exc}）"
+
+    print(f"{direct_error}，尝试公开阅读服务：{url}", file=sys.stderr)
+    try:
+        body = fetch_via_reader(url)
+        if body:
+            print(f"公开阅读服务已提取正文（{len(body)} 字符）：{url}")
+            return trim_body(body)
+        print(f"公开阅读服务也未返回正文：{url}", file=sys.stderr)
+    except Exception as exc:
+        print(
+            f"公开阅读服务抓取失败（{type(exc).__name__}: {exc}）：{url}",
+            file=sys.stderr,
+        )
+    return ""
 
 
 def attach_bodies(raw: dict[str, Any]) -> None:
@@ -691,6 +869,11 @@ def main() -> int:
         )
         return 1
 
+    print(
+        "依赖检查："
+        f"trafilatura={'可用' if importlib.util.find_spec('trafilatura') else '不可用'}，"
+        f"lxml={'可用' if importlib.util.find_spec('lxml') else '不可用'}"
+    )
     now = datetime.now(timezone.utc)
     try:
         items, errors = fetch_all_items()
